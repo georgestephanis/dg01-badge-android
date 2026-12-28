@@ -1,5 +1,7 @@
 # DG01 Badge Studio (Android)
 
+**[Try the Interactive GitHub Pages Demo →](https://georgestephanis.github.io/dg01-badge-android/)** *(live round-badge simulator with animated Pocketwatch Gears, Cyber Badge, Photo cropper, real JPEG / MJPEG AVI export, BLE protocol frame inspector, and optional Web Bluetooth live test in Chrome/Edge)*
+
 Open-source native Android replacement companion app (Kotlin + Jetpack Compose + Material 3) for **Youjie DG01 (`CCC6865`)** and **BG02 (`LJ733`)** smart round LCD badges running stock **SuperBand / FitPro** firmware — no proprietary cloud-tethered companion app required.
 
 > **Hardware note:** This app targets JieLi AC707N/AC7076A badges exposing the SuperBand/FitPro UART GATT service (`7e400001-…` or `6e400001-…`), such as the **DG01** (360×360) and **BG02 / LJ733_MB_V1.5** (240×240). Visually similar **E87 / E92 / L8** badges running **ZRun** firmware (`0xFD00`) use a different protocol.

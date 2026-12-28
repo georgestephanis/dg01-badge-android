@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>DG01 Badge Studio — Interactive Demo &amp; Protocol Inspector</title>
+  <meta name="description" content="Interactive browser demo, MJPEG AVI / JPEG exporter, Web Bluetooth tester, and BLE protocol inspector for the open-source DG01 / BG02 Android Badge Studio app.">
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <p class="brand-title">DG01 Badge Studio</p>
+          <p class="brand-sub">Open-source Android &amp; BLE companion for Youjie DG01 / BG02 badges</p>
+        </div>
+      </div>
+      <nav aria-label="Primary" class="header-nav">
+        <a href="#studio">Interactive Demo</a>
+        <a href="#protocol">Protocol Inspector</a>
+        <a href="#hardware">Hardware</a>
+        <a class="btn btn-outline" href="https://github.com/georgestephanis/dg01-badge-android" target="_blank" rel="noopener">GitHub Repo</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">Standalone • Offline • Zero Proprietary Cloud</p>
+        <h1>Design stills &amp; animations for your round BLE LCD badge</h1>
+        <p class="lead">
+          Preview custom name badges, animated pocketwatch gears, and cropped photos inside a simulated
+          <strong>BG02 (240×240)</strong> or <strong>DG01 (360×360)</strong> round display, export badge-ready
+          <strong>JPEG</strong> or <strong>MJPEG AVI</strong> files, inspect live <code>0xCD</code>/<code>0xDC</code>
+          BLE packets, or test directly over Web Bluetooth in Chrome/Edge.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#studio">Launch Studio Demo</a>
+          <a class="btn btn-outline" href="https://github.com/georgestephanis/dg01-badge-android#building--installing" target="_blank" rel="noopener">Build Android APK</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="studio" class="studio-section" aria-labelledby="studio-heading">
+      <div class="section-head">
+        <h2 id="studio-heading">Interactive Badge Studio</h2>
+        <p class="muted">Live canvas simulator with real JPEG (&le;38 KiB) &amp; RIFF/AVI MJPEG encoding.</p>
+      </div>
+
+      <div class="studio-grid">
+        <!-- Left column: Hardware bezel simulator + actions -->
+        <div class="card preview-card">
+          <div class="preview-toolbar">
+            <label for="resolution-select" class="inline-label">
+              <span>Panel</span>
+              <select id="resolution-select">
+                <option value="240" selected>BG02 — 240×240</option>
+                <option value="360">DG01 — 360×360</option>
+              </select>
+            </label>
+            <label for="toggle-clock" class="checkbox-label">
+              <input type="checkbox" id="toggle-clock" checked>
+              <span>Badge digital clock</span>
+            </label>
+          </div>
+
+          <div class="bezel-stage">
+            <div class="badge-housing" aria-label="Simulated round smart badge display">
+              <div class="badge-bezel">
+                <canvas id="badge-canvas" width="240" height="240" role="img" aria-label="Live rendered badge preview"></canvas>
+                <div id="clock-overlay" class="clock-overlay" aria-hidden="true">12:00</div>
+                <div class="glass-sheen" aria-hidden="true"></div>
+              </div>
+            </div>
+          </div>
+
+          <p id="preview-meta" class="meta-line" aria-live="polite">240×240 • Pocketwatch Gears • 16 frames @ 8 FPS</p>
+
+          <div class="action-row">
+            <button type="button" id="btn-download-jpg" class="btn btn-primary">Download JPEG</button>
+            <button type="button" id="btn-download-avi" class="btn btn-secondary">Download MJPEG AVI</button>
+          </div>
+
+          <!-- Optional live Web Bluetooth panel -->
+          <div class="ble-box">
+            <div class="ble-header">
+              <div>
+                <h3>Live Web Bluetooth Test</h3>
+                <p id="ble-status" class="muted small" aria-live="polite">Not connected (Chrome / Edge desktop &amp; Android)</p>
+              </div>
+              <button type="button" id="btn-ble-connect" class="btn btn-outline">Connect Badge</button>
+            </div>
+            <div id="ble-controls" class="ble-controls" hidden>
+              <div class="ble-stats">
+                <span id="ble-stat-name" class="pill">BG02</span>
+                <span id="ble-stat-bat" class="pill">Battery: --%</span>
+                <span id="ble-stat-storage" class="pill">Free: -- KiB</span>
+              </div>
+              <div class="action-row">
+                <button type="button" id="btn-ble-find" class="btn btn-outline">Find Badge</button>
+                <button type="button" id="btn-ble-time" class="btn btn-outline">Sync Time</button>
+                <button type="button" id="btn-ble-push" class="btn btn-primary">Push to Badge</button>
+              </div>
+              <progress id="ble-progress" max="100" value="0" hidden></progress>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right column: Mode tabs & controls -->
+        <div class="card controls-card">
+          <div class="mode-pills" role="tablist" aria-label="Badge content mode">
+            <button type="button" class="pill-btn" role="tab" aria-selected="true" data-mode="pocketwatch">Pocketwatch</button>
+            <button type="button" class="pill-btn" role="tab" aria-selected="false" data-mode="cyber">Cyber Badge</button>
+            <button type="button" class="pill-btn" role="tab" aria-selected="false" data-mode="photo">Photo</button>
+            <button type="button" class="pill-btn" role="tab" aria-selected="false" data-mode="solid">Solid Test</button>
+          </div>
+
+          <!-- Pocketwatch controls -->
+          <div id="panel-pocketwatch" class="control-panel">
+            <p class="muted small">
+              Generates an animated mechanical brass escapement loop with optional live hands preview,
+              leaving room at the top for the badge's built-in digital clock overlay.
+            </p>
+            <div class="field-group">
+              <label for="pw-theme">Dial Finish</label>
+              <select id="pw-theme">
+                <option value="brass" selected>Antique Brass &amp; Obsidian</option>
+                <option value="silver">Brushed Silver &amp; Midnight</option>
+                <option value="copper">Steampunk Copper &amp; Emerald</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="pw-fps">Animation Speed: <strong id="pw-fps-val">8 FPS</strong></label>
+              <input type="range" id="pw-fps" min="2" max="15" value="8">
+            </div>
+            <label for="pw-hands" class="checkbox-label">
+              <input type="checkbox" id="pw-hands" checked>
+              <span>Draw analog pocketwatch hands (current local time)</span>
+            </label>
+          </div>
+
+          <!-- Cyber Badge controls -->
+          <div id="panel-cyber" class="control-panel" hidden>
+            <div class="field-group">
+              <label for="cyber-title">Main Title</label>
+              <input type="text" id="cyber-title" value="DG01" maxlength="20" autocomplete="off">
+            </div>
+            <div class="field-group">
+              <label for="cyber-subtitle">Subtitle / Handle</label>
+              <input type="text" id="cyber-subtitle" value="@cyberbadge" maxlength="28" autocomplete="off">
+            </div>
+            <div class="field-group">
+              <label for="cyber-style">Ring Animation</label>
+              <select id="cyber-style">
+                <option value="neon" selected>Spinning Neon Ring</option>
+                <option value="pulse">Pulse Halo</option>
+                <option value="rainbow">Rainbow Spectrum</option>
+                <option value="static">Static Still</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="cyber-accent">Accent Color</label>
+              <div class="swatch-row" id="cyber-swatches">
+                <button type="button" class="swatch" data-color="#38bdf8" style="--swatch:#38bdf8" aria-label="Sky Cyan" aria-pressed="true"></button>
+                <button type="button" class="swatch" data-color="#a78bfa" style="--swatch:#a78bfa" aria-label="Violet" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#34d399" style="--swatch:#34d399" aria-label="Emerald" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#fbbf24" style="--swatch:#fbbf24" aria-label="Amber" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#fb7185" style="--swatch:#fb7185" aria-label="Rose" aria-pressed="false"></button>
+              </div>
+              <input type="hidden" id="cyber-accent" value="#38bdf8">
+            </div>
+          </div>
+
+          <!-- Photo controls -->
+          <div id="panel-photo" class="control-panel" hidden>
+            <div class="field-group">
+              <label for="photo-file">Choose Image (PNG, JPEG, WebP)</label>
+              <input type="file" id="photo-file" accept="image/*">
+            </div>
+            <div class="field-group">
+              <label for="photo-zoom">Zoom: <strong id="photo-zoom-val">1.00×</strong></label>
+              <input type="range" id="photo-zoom" min="50" max="300" value="100">
+            </div>
+            <div class="field-group">
+              <label for="photo-pan-x">Horizontal Pan</label>
+              <input type="range" id="photo-pan-x" min="-100" max="100" value="0">
+            </div>
+            <div class="field-group">
+              <label for="photo-pan-y">Vertical Pan</label>
+              <input type="range" id="photo-pan-y" min="-100" max="100" value="0">
+            </div>
+            <label for="photo-pixelated" class="checkbox-label">
+              <input type="checkbox" id="photo-pixelated">
+              <span>Crisp pixel-art scaling (disable smoothing)</span>
+            </label>
+          </div>
+
+          <!-- Solid Test controls -->
+          <div id="panel-solid" class="control-panel" hidden>
+            <p class="muted small">Generate a solid RGB test color for quick display &amp; BLE verification.</p>
+            <div class="field-group">
+              <label for="solid-color">Test Color</label>
+              <input type="color" id="solid-color" value="#ef4444">
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="protocol" class="section" aria-labelledby="protocol-heading">
+      <div class="section-head">
+        <h2 id="protocol-heading">Live BLE Protocol Frame Inspector</h2>
+        <p class="muted">Exact <code>0xCD</code> / <code>0xDC</code> NUS TX frames generated by the Android app for <code>7e400002-b5a3-f393-e0a9-e50e24dcca9d</code>.</p>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <caption>Real-time DG01 / BG02 SuperBand BLE command frames</caption>
+            <thead>
+              <tr>
+                <th scope="col">Command</th>
+                <th scope="col">Cmd / Sub</th>
+                <th scope="col">Wire Bytes (Hex)</th>
+              </tr>
+            </thead>
+            <tbody id="protocol-table-body">
+              <tr>
+                <th scope="row">Find Badge</th>
+                <td><code>18 / 11</code></td>
+                <td><code id="hex-find">cd 00 06 12 01 0b 00 01 01</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Sync Local Time</th>
+                <td><code>18 / 1</code></td>
+                <td><code id="hex-time">--</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Read Dial Geometry</th>
+                <td><code>32 / 2</code></td>
+                <td><code>cd 00 05 20 01 02 00 00</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Query Stream Token</th>
+                <td><code>32 / 3</code></td>
+                <td><code>cd 00 05 20 01 03 00 00</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Query Free Storage</th>
+                <td><code>32 / 4</code></td>
+                <td><code>cd 00 05 20 01 04 00 00</code></td>
+              </tr>
+              <tr>
+                <th scope="row">BG02 Media Start</th>
+                <td><code>31 / 2</code></td>
+                <td><code id="hex-start">--</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="hardware" class="section" aria-labelledby="hardware-heading">
+      <div class="section-head">
+        <h2 id="hardware-heading">Hardware &amp; Documentation</h2>
+        <p class="muted">Everything documented cleanly for contributors and AI coding agents.</p>
+      </div>
+      <div class="info-grid">
+        <article class="card">
+          <h3>BG02 (LJ733_MB_V1.5)</h3>
+          <p class="muted small">
+            240×240 IPS • JieLi AC7076A6 • FW <code>V35922</code> • Hardware-verified for JPEG stills (&le;38 KiB),
+            MJPEG AVI animations, dynamic stream tokens, free storage queries, time sync, and Find Badge.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Youjie DG01 (CCC6865)</h3>
+          <p class="muted small">
+            360×360 IPS • JieLi AC707N • Built-in pure-Kotlin Khronos ETC2 RGB8 compressor, JieLi RU50 container
+            builder with vendor CRC-16/XMODEM, and raw RGB565 support.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Docs &amp; Specs</h3>
+          <ul class="doc-links">
+            <li><a href="https://github.com/georgestephanis/dg01-badge-android/blob/main/docs/PROTOCOL.md">BLE Protocol Reference</a></li>
+            <li><a href="https://github.com/georgestephanis/dg01-badge-android/blob/main/docs/RU50_FORMAT.md">JieLi RU50 &amp; ETC2 Spec</a></li>
+            <li><a href="https://github.com/georgestephanis/dg01-badge-android/blob/main/AGENTS.md">AGENTS.md Contributor Guide</a></li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p class="muted small">
+        MIT Licensed • Open-source replacement for SuperBand / FitPro badge apps •
+        <a href="https://github.com/georgestephanis/dg01-badge-android">georgestephanis/dg01-badge-android</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="demo.js"></script>
+</body>
+</html>
