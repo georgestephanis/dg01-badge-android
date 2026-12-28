@@ -14,6 +14,8 @@ This file documents the architecture, build/test workflow, protocol invariants, 
 |---|---|
 | `app/src/main/java/com/dg01/badge/protocol/GattUuids.kt` | UUID constants for DG01 NUS (`7e40…`), FitPro APK NUS (`6e40…`), SIG DIS (`0x180A`), Battery (`0x180F`), and JieLi vendor services (`0x3802`, `0xAA00`, `0xAE00`). |
 | `app/src/main/java/com/dg01/badge/protocol/Dg01Protocol.kt` | Pure JVM wire encoders/decoders (`0xCD` / `0xDC`), `CdNotifyAssembler`, `PreflightUpload2`, `parseDialClockInfo`, `dial31` & `file34` framing. **Must stay Android-free** so fast JUnit tests run on the JVM without Robolectric. |
+| `app/src/main/java/com/dg01/badge/imaging/AviEncoder.kt` | Pure-Kotlin RIFF/AVI `MJPG` container builder with `idx1` index. **Must stay Android-free.** |
+| `app/src/main/java/com/dg01/badge/imaging/AnimationProcessor.kt` | Procedural cyber loop generator, GIF (`Movie`) & video (`MediaMetadataRetriever`) frame extraction, and storage-budgeted MJPEG AVI encoding. |
 | `app/src/main/java/com/dg01/badge/imaging/Etc2Encoder.kt` | Khronos-compliant ETC2 RGB8 (Individual + Differential modes) block encoder + reference decoder for round-trip PSNR testing. **Must stay Android-free.** |
 | `app/src/main/java/com/dg01/badge/imaging/Ru50Encoder.kt` | JieLi RU50 container builder, vendor CRC-16/XMODEM table, and RGB565 LE/BE encoders. **Must stay Android-free.** |
 | `app/src/main/java/com/dg01/badge/imaging/BadgeImageProcessor.kt` | Android `Bitmap` loading, circular crop/pan/zoom, built-in cyber name badge renderer, and encoding dispatch. |
@@ -50,7 +52,7 @@ adb logcat -s DG01Badge:I
 5. **DG01 vs APK UART UUIDs:** Hardware exposes `7e400001/02/03`, while stock FitPro APKs reference `6e400001/02/03`. Always probe `7e40…` first and fall back to `6e40…`.
 6. **RU50 reserved zero region starts at `0x50`, NOT `0x14`:** In upstream `ru50_convert.py`, `HEADER_RESERVED_OFF = 0x14` is a uint32-pointer offset (`0x14 * 4 = 0x50`) mistakenly treated as a byte offset, which zeros out `0x14..0x4F` (wiping width, height, flags, CRCs, and payload length). Our `Ru50Encoder.kt` preserves `0x00..0x4F` and keeps `0x50..0x44F` (`0x400` bytes) zeroed before `PAYLOAD_OFFSET = 0x450`. Do not reintroduce that bug.
 7. **ETC2 pixel order & Differential bounds:** ETC2 4×4 blocks use **column-major** pixel indexing (`p = x * 4 + y`), **big-endian** 64-bit words, and in Differential mode `base + delta` **must** stay within `[0, 31]` for R, G, and B (overflowing triggers ETC2 T/H/Planar decoding).
-8. **`cmd 31/3` finish payload:** Keep `finishSumOnly = true` (4-byte BE byte-sum, verified via iOS sysdiagnose captures on DG01) as default, while retaining `finishSumOnly = false` (8-byte `[len BE 4][sum BE 4]`) as a user toggle in Protocol Tuning.
+8. **BG02 (`LJ733_MB_V1.5` / `V35922`) uses JPEG & MJPEG AVI — NOT RU50:** On `V35922`, send `[fileLen BE 4] + rawBytes` where `rawBytes` is a baseline JPEG (`≤ 38 KiB`, `mediaType = 0x02`) or an MJPEG AVI (`mediaType = 0x01`), preceded by `cmd 32/3` dynamic stream token query, `5000`-byte chunks (`maxStreamChunkSize` from `cmd 32/2` bytes `30..31`) with **32-bit** BE chunk checksums, `0xDC` notify ACKs back to the badge for each `0xCD` status packet, and a 4-byte BE sum-only finish frame (`cmd 31/3`).
 9. **Edge-to-edge UI insets (Android 15+/17):** Keep `Modifier.statusBarsPadding()` on top headers so titles do not collide with the system status bar.
 
 ## 5. Security, Secrets & Privacy Rules

@@ -132,4 +132,50 @@ class Dg01ProtocolTest {
         assertTrue(Dg01Protocol.isFatalWatchThemeStatus(3))
         assertFalse(Dg01Protocol.isFatalWatchThemeStatus(2))
     }
+
+    @Test
+    fun bg02JpegStartChunkAndNotifyAckMatchPr4Capture() {
+        val start = Dg01Protocol.buildBg02JpegStart(11_189)
+        assertArrayEquals(
+            byteArrayOf(
+                0xCD.toByte(), 0x00, 0x16, 0x1F, 0x01, 0x02, 0x00, 0x11,
+                0x00, 0x00, 0x15, 0xA2.toByte(), 0x02, 0x08,
+                0x00, 0x00, 0x00,
+                0x00, 0x00, 0x2B, 0xB5.toByte(),
+                0x00, 0x00, 0x00, 0x00
+            ),
+            start
+        )
+
+        val success = byteArrayOf(0xCD.toByte(), 0x00, 0x09, 0x20, 0x01, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02)
+        assertArrayEquals(
+            byteArrayOf(0xDC.toByte(), 0x00, 0x05, 0x20, 0x01, 0x00, 0x0C, 0x01),
+            Dg01Protocol.buildNotifyAck(success)
+        )
+
+        val chunk = Dg01Protocol.buildBg02JpegChunk(0x0102, ByteArray(5000) { 0xFF.toByte() })
+        assertArrayEquals(
+            byteArrayOf(0xCD.toByte(), 0x13, 0x93.toByte(), 0x1F, 0x01, 0x01, 0x13, 0x8E.toByte(), 0x01, 0x02),
+            chunk.copyOfRange(0, 10)
+        )
+        assertArrayEquals(
+            byteArrayOf(0x00, 0x13, 0x74, 0x7B),
+            chunk.copyOfRange(chunk.size - 4, chunk.size)
+        )
+
+        // AVI start sets mediaType byte (offset 8 + 4 = 12) to 0x01
+        val aviStart = Dg01Protocol.buildBg02MediaStart(payloadLength = 50_000, mediaType = Dg01Protocol.MEDIA_TYPE_AVI)
+        assertEquals(0x01, aviStart[12].toInt() and 0xFF)
+
+        // Storage free space (cmd 32/4) & transfer token (cmd 32/3)
+        val storagePkt = Dg01Protocol.getProtocol(32, 4, byteArrayOf(0, 0, 0, 0, 0x00, 0x08, 0x00, 0x00))
+        assertEquals(524_288L, Dg01Protocol.parseFreeStorageBytes(storagePkt))
+
+        val tokenPkt = Dg01Protocol.getProtocol(32, 3, byteArrayOf(0, 0, 0x00, 0x00, 0x15, 0xA2.toByte()))
+        assertEquals(0x000015A2, Dg01Protocol.parseStreamToken(tokenPkt))
+
+        // Insufficient storage status code
+        assertTrue(Dg01Protocol.isFatalWatchThemeStatus(100_010_240))
+        assertTrue(Dg01Protocol.watchThemeErrorMessage(100_010_240)!!.contains("10.0 KiB"))
+    }
 }

@@ -12,6 +12,8 @@ import android.graphics.Path
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
+import com.dg01.badge.protocol.Dg01Protocol
+import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
 
@@ -21,6 +23,7 @@ enum class ImageScaleMode {
 }
 
 enum class BadgeEncodingFormat(val label: String, val description: String) {
+    BG02_JPEG("BG02 JPEG", "240×240 baseline JPEG ≤38 KB (verified on BG02 V35922)"),
     RU50_ETC2("RU50 (ETC2)", "JieLi RU50 header + ETC2 RGB8 (~66 KB @ 360×360)"),
     RGB565_LE("RGB565 (LE)", "Raw RGB565 little-endian (~259 KB @ 360×360)"),
     RGB565_BE("RGB565 (BE)", "Raw RGB565 big-endian (~259 KB @ 360×360)"),
@@ -208,15 +211,34 @@ object BadgeImageProcessor {
     }
 
     fun encodeBitmap(bitmap: Bitmap, format: BadgeEncodingFormat): ByteArray {
+        if (format == BadgeEncodingFormat.BG02_JPEG) {
+            return encodeBg02JpegPayload(bitmap)
+        }
         val w = bitmap.width
         val h = bitmap.height
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         return when (format) {
+            BadgeEncodingFormat.BG02_JPEG -> encodeBg02JpegPayload(bitmap)
             BadgeEncodingFormat.RU50_ETC2 -> Ru50Encoder.encodeArgbToRu50(pixels, w, h)
             BadgeEncodingFormat.RGB565_LE -> Ru50Encoder.encodeArgbToRgb565(pixels, w, h, littleEndian = true)
             BadgeEncodingFormat.RGB565_BE -> Ru50Encoder.encodeArgbToRgb565(pixels, w, h, littleEndian = false)
             BadgeEncodingFormat.RAW_BIN -> Ru50Encoder.encodeArgbToRu50(pixels, w, h)
         }
+    }
+
+    /**
+     * Compresses a bitmap to a baseline JPEG strictly under `BG02_JPEG_MAX_BYTES` (38 KB;
+     * JPEGs > 40 KiB render black on BG02 V35922) and wraps it with the 4-byte BE length header.
+     */
+    fun encodeBg02JpegPayload(bitmap: Bitmap): ByteArray {
+        var jpegBytes = ByteArray(0)
+        for (quality in intArrayOf(90, 82, 74, 65, 55, 45, 35)) {
+            val baos = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            jpegBytes = baos.toByteArray()
+            if (jpegBytes.size <= Dg01Protocol.BG02_JPEG_MAX_BYTES) break
+        }
+        return Dg01Protocol.buildBg02JpegPayload(jpegBytes)
     }
 }

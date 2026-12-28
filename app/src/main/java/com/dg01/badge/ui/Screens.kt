@@ -72,12 +72,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -99,6 +101,7 @@ import com.dg01.badge.ble.ProtocolLogEntry
 import com.dg01.badge.ble.ScannedBadge
 import com.dg01.badge.ble.UploadProtocol
 import com.dg01.badge.imaging.BadgeEncodingFormat
+import com.dg01.badge.imaging.CyberAnimStyle
 import com.dg01.badge.imaging.ImageScaleMode
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -604,10 +607,13 @@ private fun DashboardTab(viewModel: BadgeViewModel) {
                     InfoRow("Screen Type / Grade", "${dial.screenType} / ${dial.grade}")
                     InfoRow("Model / MCU", listOfNotNull(dial.mainModel, dial.mchModel).joinToString(" • ").ifEmpty { "—" })
                     InfoRow(
-                        "Config Byte / Chunk",
-                        "${dial.configByte?.let { "0x${it.toString(16).padStart(2, '0')}" } ?: "none"} → ${dial.recommendedChunkSize} B chunks"
+                        "Config / Max Chunk",
+                        "${dial.configByte?.let { "0x${it.toString(16).padStart(2, '0')}" } ?: "none"} → ${dial.maxStreamChunkSize ?: dial.recommendedChunkSize} B"
                     )
-                    InfoRow("RGB565 Size", "${dial.rgb565ByteSize} bytes")
+                    InfoRow(
+                        "Free Flash Storage",
+                        info.freeStorageBytes?.let { "${it / 1024} KiB ($it B)" } ?: "—"
+                    )
                 } else {
                     Text(
                         "Not queried yet. Tap \"Dial Dims (32/2)\" above after connecting.",
@@ -689,8 +695,24 @@ private fun StudioTab(viewModel: BadgeViewModel) {
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) viewModel.onPhotoSelected(uri)
     }
+    val animPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) viewModel.onAnimationMediaSelected(uri)
+    }
     val binPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) viewModel.onRawBinSelected(uri)
+    }
+
+    var animFrameIndex by remember { mutableIntStateOf(0) }
+    LaunchedEffect(studio.sourceMode, studio.animFrames, studio.animFps) {
+        if (studio.sourceMode == StudioSourceMode.ANIMATION && studio.animFrames.size > 1) {
+            val frameDelay = (1000L / studio.animFps.coerceIn(1, 30)).coerceAtLeast(33L)
+            while (true) {
+                delay(frameDelay)
+                animFrameIndex = (animFrameIndex + 1) % studio.animFrames.size
+            }
+        } else {
+            animFrameIndex = 0
+        }
     }
 
     val isReady = connectionState == ConnectionState.READY
@@ -718,7 +740,11 @@ private fun StudioTab(viewModel: BadgeViewModel) {
                     .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val bmp = studio.previewBitmap
+                val bmp = if (studio.sourceMode == StudioSourceMode.ANIMATION && studio.animFrames.isNotEmpty()) {
+                    studio.animFrames[animFrameIndex % studio.animFrames.size]
+                } else {
+                    studio.previewBitmap
+                }
                 if (bmp != null) {
                     Image(
                         bitmap = bmp.asImageBitmap(),
@@ -776,6 +802,109 @@ private fun StudioTab(viewModel: BadgeViewModel) {
                             ),
                             onSelect = { viewModel.updateNameBadge(accentColor = it) }
                         )
+                    }
+
+                    StudioSourceMode.ANIMATION -> {
+                        Text("MJPEG AVI Animation", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AnimationInputKind.entries.forEach { kind ->
+                                FilterChip(
+                                    selected = studio.animInputKind == kind,
+                                    onClick = { viewModel.setAnimationInputKind(kind) },
+                                    label = { Text(kind.label) }
+                                )
+                            }
+                        }
+
+                        if (studio.animInputKind == AnimationInputKind.CYBER_LOOP) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CyberAnimStyle.entries.forEach { style ->
+                                    FilterChip(
+                                        selected = studio.cyberAnimStyle == style,
+                                        onClick = { viewModel.setCyberAnimStyle(style) },
+                                        label = { Text(style.label) }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = studio.badgeTitle,
+                                onValueChange = { viewModel.updateNameBadge(title = it) },
+                                label = { Text("Main Title") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = studio.badgeSubtitle,
+                                onValueChange = { viewModel.updateNameBadge(subtitle = it) },
+                                label = { Text("Subtitle / Handle") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            ColorSwatchRow(
+                                selected = studio.accentColorInt,
+                                colors = listOf(
+                                    AndroidColor.rgb(56, 189, 248),
+                                    AndroidColor.rgb(167, 139, 250),
+                                    AndroidColor.rgb(52, 211, 153),
+                                    AndroidColor.rgb(251, 191, 36),
+                                    AndroidColor.rgb(251, 113, 133)
+                                ),
+                                onSelect = { viewModel.updateNameBadge(accentColor = it) }
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        studio.animSourceLabel ?: "Pick an animated GIF or short video",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (studio.animFrames.isNotEmpty()) {
+                                        Text(
+                                            "${studio.animFrames.size} frames extracted @ ${studio.animFps} FPS",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AccentEmerald
+                                        )
+                                    }
+                                }
+                                Button(onClick = { animPicker.launch(arrayOf("image/gif", "video/*")) }) {
+                                    Text("Pick GIF / Video")
+                                }
+                            }
+                            Text(
+                                "Max Clip Length: ${String.format("%.1fs", studio.animMaxDurationSec)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Slider(
+                                value = studio.animMaxDurationSec,
+                                onValueChange = { viewModel.setAnimDuration(it) },
+                                valueRange = 1f..6f,
+                                steps = 9
+                            )
+                        }
+
+                        Text("Playback Speed: ${studio.animFps} FPS (${studio.animFrames.size} frames)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Slider(
+                            value = studio.animFps.toFloat(),
+                            onValueChange = { viewModel.setAnimFps(it.toInt()) },
+                            valueRange = 2f..15f,
+                            steps = 12
+                        )
+                        if (studio.lastEncodeSummary != null && studio.lastEncodedSize != null) {
+                            Text(
+                                "Last AVI: ${studio.lastEncodedSize!! / 1024} KiB — ${studio.lastEncodeSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = AccentCyan
+                            )
+                        }
                     }
 
                     StudioSourceMode.PHOTO -> {
@@ -863,7 +992,7 @@ private fun StudioTab(viewModel: BadgeViewModel) {
         }
 
         // Encoding Format Card
-        if (studio.sourceMode != StudioSourceMode.RAW_BIN) {
+        if (studio.sourceMode != StudioSourceMode.RAW_BIN && studio.sourceMode != StudioSourceMode.ANIMATION) {
             Card(colors = CardDefaults.cardColors(containerColor = SurfaceDark)) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -873,6 +1002,7 @@ private fun StudioTab(viewModel: BadgeViewModel) {
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(
+                            BadgeEncodingFormat.BG02_JPEG,
                             BadgeEncodingFormat.RU50_ETC2,
                             BadgeEncodingFormat.RGB565_LE,
                             BadgeEncodingFormat.RGB565_BE
@@ -951,6 +1081,11 @@ private fun StudioTab(viewModel: BadgeViewModel) {
                             )
                         }
                     }
+
+                    ToggleOption(
+                        label = "Fast MTU upload (up to 487B/write, BG02 JPEG & AVI)",
+                        checked = opts.fastMtuUpload
+                    ) { v -> viewModel.updateUploadOptions { it.copy(fastMtuUpload = v) } }
 
                     ToggleOption(
                         label = "Extended 17-byte dial start (upload-2 capture)",
@@ -1088,7 +1223,15 @@ private fun StudioTab(viewModel: BadgeViewModel) {
                 Icon(Icons.Default.FileUpload, null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (isReady) "Push to Badge (${studio.encodingFormat.label})" else "Connect to Badge First",
+                    if (isReady) {
+                        if (studio.sourceMode == StudioSourceMode.ANIMATION) {
+                            "Push Animation to Badge (AVI)"
+                        } else {
+                            "Push to Badge (${studio.encodingFormat.label})"
+                        }
+                    } else {
+                        "Connect to Badge First"
+                    },
                     fontWeight = FontWeight.Bold
                 )
             }

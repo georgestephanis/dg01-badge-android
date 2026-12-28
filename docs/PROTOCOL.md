@@ -50,8 +50,10 @@ For command `cmd`, sub-key `sub`, and payload `P` of length `L`:
 | **Sync Time** | `cmd=18 (0x12)`, `sub=1`, 4-byte BE bitfield | `(sec & 0x3F) \| ((year-2000) << 26) \| (month << 22) \| (day << 17) \| (hour << 12) \| (min << 6)` |
 | **Find Badge** | `CD 00 06 12 01 0B 00 01 01` | Flashes/alerts the badge; replies `DC 00 05 12 0B …` |
 | **Query Info Key** | `getNoValueProtocol(26, key)` | Keys: `1`=profile, `10`=classic BT addr, `12`=device info, `16`=HW rev, `20`=model/MAC |
-| **Dial Clock Info** | `getNoValueProtocol(32, 2)` | Reply `0xCD` payload: `screenType(1)`, `grade(1)`, `width(BE2)`, `height(BE2)`, `lenMch(1)+mch`, `lenMain(1)+main`, `config(1)` |
+| **Dial Clock Info** | `getNoValueProtocol(32, 2)` | Reply `0xCD` payload: `screenType(1)`, `grade(1)`, `width(BE2)`, `height(BE2)`, `lenMch(1)+mch`, `lenMain(1)+main`, `config(1)`, …, `maxChunk(BE2 @ bytes 30..31)` (`5000` on BG02) |
 | **Dial Status Poll** | `getNoValueProtocol(32, 1)` | Status poll during `dial31` uploads |
+| **Transfer Token** | `getNoValueProtocol(32, 3)` | Reply `0xCD` payload bytes `2..5` = 4-byte BE `streamToken` (e.g. `0x000015a2`) for BG02 JPEG/AVI start header |
+| **Free Storage Query** | `getNoValueProtocol(32, 4)` | Reply `0xCD` payload bytes `4..7` = 4-byte BE free flash space in bytes |
 | **File Status Poll** | `getNoValueProtocol(35, 1)` | Status poll during `file34` uploads |
 
 ### Chunk Size Rule (`config` byte)
@@ -80,7 +82,23 @@ For example, BG02 (`LJ733`) returns `config = 0x07` → `120 B` chunks.
    - `file34` (`cmd 34/3`): empty `getNoValueProtocol(34, 3)`.
    - Wait for ACK status `2` (success).
 
-### Fatal Device Status Codes (`< 1000`)
+## 5. BG02 (`V35922`) Still JPEG & MJPEG AVI Animation Stream (Hardware-Verified)
+
+Verified end-to-end on **BG02 (`LJ733_MB_V1.5`, FW `V35922`, 240×240)**:
+
+1. **Query transfer token:** Send `cmd 32/3` (`getNoValueProtocol(32, 3)`), parse 4-byte BE `streamToken` at payload bytes `2..5` (default `0x000015a2`).
+2. **Wrap payload:** `wirePayload = [mediaBytes.size BE 4] + mediaBytes`.
+   - **Still image:** baseline JPEG (`≤ 38 KiB`; JPEGs > 40 KiB render black on `V35922`).
+   - **Animation:** standard `RIFF`/`AVI ` with `MJPG` JPEG frames (`00dc`, 2-byte aligned) and `idx1` index.
+3. **Start frame (`cmd 31/2`, 17-byte payload):**
+   `[streamToken BE 4][mediaType (0x01=AVI, 0x02=JPEG)][0x08][0, 0, 0][wirePayload.size BE 4][0, 0, 0, 0]`
+   Wait for `0xCD` status `1000`, replying with `[0xDC, 0x00, 0x05, rxCmd, rxSub, rxLenHi, rxLenLo, 0x01]` for each `0xCD` packet.
+4. **Chunks (`cmd 31/1`, `maxChunk = 5000` bytes):**
+   `[seq BE 2] + chunk + [u32_be(sum(seqBytes + chunk))]` (4-byte **32-bit** checksum!). Wait for `1000 + seq` and reply with `0xDC` notify ACK.
+5. **Finish (`cmd 31/3`):**
+   4-byte BE wrapping sum of all `wirePayload` bytes → badge replies `0xCD` status `2` and displays the image or animation immediately.
+
+### Fatal Device Status Codes
 
 | Code | Meaning |
 |---|---|
@@ -90,3 +108,4 @@ For example, BG02 (`LJ733`) returns `config = 0x07` → `120 B` chunks.
 | `4` | Device is charging (`ERROR_CHARGE_BATTERY`) |
 | `5` | Out of memory (`ERROR_OUT_OF_MEMORY`) |
 | `7` | Not ready / unknown error (`ERROR_UNKNOWN`) |
+| `100_000_000 .. 199_999_999` | Insufficient storage — need `(code - 100_000_000)` more bytes |

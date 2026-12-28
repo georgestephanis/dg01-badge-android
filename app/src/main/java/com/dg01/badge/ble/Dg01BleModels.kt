@@ -11,6 +11,8 @@ enum class ConnectionState {
 }
 
 enum class UploadProtocol(val label: String) {
+    BG02_JPEG("BG02 JPEG (Still)"),
+    BG02_AVI("BG02 AVI (Animation)"),
     DIAL_31("Dial 31 (WatchTheme)"),
     FILE_34("File 34 (BleFileSend)")
 }
@@ -43,13 +45,14 @@ data class DeviceInfoSnapshot(
     val batteryRawHex: String? = null,
     val uartProfile: String? = null,
     val discoveredServices: List<String> = emptyList(),
-    val dialInfo: DialClockInfo? = null
+    val dialInfo: DialClockInfo? = null,
+    val freeStorageBytes: Long? = null
 )
 
 data class UploadOptions(
     val protocol: UploadProtocol = UploadProtocol.DIAL_31,
-    val preflight: PreflightMode = PreflightMode.UPLOAD2_CAPTURE,
-    val extendedDialStart: Boolean = false,
+    val preflight: PreflightMode = PreflightMode.BASIC,
+    val extendedDialStart: Boolean = true,
     val mid4FromDims: Boolean = false,
     val finishSumOnly: Boolean = true,
     val chunkSizeOverride: Int? = null, // null = auto from dial config (120 or 200)
@@ -65,7 +68,8 @@ data class UploadOptions(
     val writeWithoutResponse: Boolean = true,
     val minBatteryPercent: Int = 0,
     val width: Int = 360,
-    val height: Int = 360
+    val height: Int = 360,
+    val fastMtuUpload: Boolean = true
 )
 
 data class UploadProgress(

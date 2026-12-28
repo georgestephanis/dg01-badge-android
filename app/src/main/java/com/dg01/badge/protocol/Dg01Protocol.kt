@@ -39,9 +39,19 @@ object Dg01Protocol {
     const val SUB_DIAL_NOTIFY_FILE: Int = 1
     const val SUB_DIAL_NOTIFY_CLOCK_INFO: Int = 2
     const val SUB_DIAL_NOTIFY_CONTROL: Int = 3
+    const val SUB_DIAL_FREE_STORAGE: Int = 4
 
-    // --- Default extended start OEM bytes from `upload-2.log.pcapng` ---
+    // --- Media Type Bytes in BG02 / SuperBand Stream Start Header ---
+    const val MEDIA_TYPE_AVI: Int = 0x01
+    const val MEDIA_TYPE_JPEG: Int = 0x02
+
+    // --- Default extended start OEM bytes ---
     val DEFAULT_EXTENDED_MID4: ByteArray = byteArrayOf(0x15, 0xA2.toByte(), 0x00, 0x08)
+    // --- BG02 (LJ733_MB_V1.5 / V35922) JPEG upload OEM bytes (PR #4) ---
+    val BG02_JPEG_MID4: ByteArray = byteArrayOf(0x15, 0xA2.toByte(), 0x02, 0x08)
+    const val BG02_DEFAULT_STREAM_TOKEN: Int = 0x000015A2
+    const val BG02_JPEG_CHUNK_SIZE: Int = 5000
+    const val BG02_JPEG_MAX_BYTES: Int = 38_000 // JPEGs > 40 KiB render black on V35922
 
     // --- Preflight upload-2 exact frames from iPhone capture ---
     val PREFLIGHT_UPLOAD2_DC1: ByteArray = byteArrayOf(
@@ -153,6 +163,12 @@ object Dg01Protocol {
     /** `SendData.getDialUpdateStatus()` — cmd 32 sub 1. */
     fun buildGetDialStatus(): ByteArray = getNoValueProtocol(CMD_DIAL_READ, SUB_DIAL_NOTIFY_FILE)
 
+    /** Query dynamic transfer token before BG02/SuperBand media stream — cmd 32 sub 3. */
+    fun buildGetStreamToken(): ByteArray = getNoValueProtocol(CMD_DIAL_READ, SUB_DIAL_NOTIFY_CONTROL)
+
+    /** Query free badge flash storage in bytes — cmd 32 sub 4. */
+    fun buildGetFreeStorage(): ByteArray = getNoValueProtocol(CMD_DIAL_READ, SUB_DIAL_FREE_STORAGE)
+
     /** `SendData.getFileSendStatus()` — cmd 35 sub 1. */
     fun buildGetFileSendStatus(): ByteArray = getNoValueProtocol(CMD_FILE_STATUS, 1)
 
@@ -251,6 +267,98 @@ object Dg01Protocol {
         buildUartFileChunk(CMD_FILE_UART, seq, chunk)
 
     /**
+     * BG02 (`LJ733_MB_V1.5` / `V35922`) JPEG payload envelope: `[jpegLen BE 4] + jpegBytes`.
+     */
+    fun buildBg02JpegPayload(jpegBytes: ByteArray): ByteArray {
+        val out = ByteArray(4 + jpegBytes.size)
+        intToBe4(jpegBytes.size).copyInto(out, 0)
+        jpegBytes.copyInto(out, 4)
+        return out
+    }
+
+    /**
+     * BG02 (`V35922`) / SuperBand media start frame (`cmd 31 sub 2`, 17-byte payload):
+     * `[streamToken BE 4][mediaType (0x01=AVI, 0x02=JPEG)][0x08][0, 0, 0][payloadLen BE 4][0, 0, 0, 0]`.
+     */
+    fun buildBg02MediaStart(
+        payloadLength: Int,
+        mediaType: Int = MEDIA_TYPE_JPEG,
+        streamToken: Int = BG02_DEFAULT_STREAM_TOKEN
+    ): ByteArray {
+        val payload = ByteArray(17)
+        intToBe4(streamToken).copyInto(payload, destinationOffset = 0)
+        payload[4] = (mediaType and 0xFF).toByte()
+        payload[5] = 0x08
+        // bytes 6..8 = 0
+        intToBe4(payloadLength).copyInto(payload, destinationOffset = 9)
+        // bytes 13..16 = 0
+        return getProtocol(CMD_DIAL_TRANSFER, SUB_DIAL_START, payload)
+    }
+
+    /** Backwards-compatible helper for BG02 JPEG start (`mediaType = 0x02`). */
+    fun buildBg02JpegStart(payloadLength: Int, streamToken: Int = BG02_DEFAULT_STREAM_TOKEN): ByteArray =
+        buildBg02MediaStart(payloadLength, MEDIA_TYPE_JPEG, streamToken)
+
+    /** Parse 4-byte BE stream token from `cmd 32 sub 3` reply payload (bytes 2..5 after 8-byte header). */
+    fun parseStreamToken(packet: ByteArray): Int? {
+        if (packet.size < 14 || (packet[0].toInt() and 0xFF) != MAGIC_CD) return null
+        if ((packet[3].toInt() and 0xFF) != CMD_DIAL_READ || (packet[5].toInt() and 0xFF) != SUB_DIAL_NOTIFY_CONTROL) return null
+        val plen = ((packet[6].toInt() and 0xFF) shl 8) or (packet[7].toInt() and 0xFF)
+        if (plen < 6 || packet.size < 8 + plen) return null
+        return ((packet[10].toInt() and 0xFF) shl 24) or
+            ((packet[11].toInt() and 0xFF) shl 16) or
+            ((packet[12].toInt() and 0xFF) shl 8) or
+            (packet[13].toInt() and 0xFF)
+    }
+
+    /** Parse free flash storage in bytes from `cmd 32 sub 4` reply payload (bytes 4..7 after 8-byte header). */
+    fun parseFreeStorageBytes(packet: ByteArray): Long? {
+        if (packet.size < 16 || (packet[0].toInt() and 0xFF) != MAGIC_CD) return null
+        if ((packet[3].toInt() and 0xFF) != CMD_DIAL_READ || (packet[5].toInt() and 0xFF) != SUB_DIAL_FREE_STORAGE) return null
+        val plen = ((packet[6].toInt() and 0xFF) shl 8) or (packet[7].toInt() and 0xFF)
+        if (plen < 8 || packet.size < 8 + plen) return null
+        return (((packet[12].toInt() and 0xFF).toLong() shl 24) or
+            ((packet[13].toInt() and 0xFF).toLong() shl 16) or
+            ((packet[14].toInt() and 0xFF).toLong() shl 8) or
+            (packet[15].toInt() and 0xFF).toLong())
+    }
+
+    /**
+     * BG02 (`V35922`) JPEG chunk frame (`cmd 31 sub 1`):
+     * Uses 5000-byte chunks and a **32-bit** BE byte sum (`[seq BE 2] + chunk + [sum32 BE 4]`).
+     */
+    fun buildBg02JpegChunk(seq: Int, chunk: ByteArray): ByteArray {
+        val body = ByteArray(2 + chunk.size + 4)
+        body[0] = ((seq ushr 8) and 0xFF).toByte()
+        body[1] = (seq and 0xFF).toByte()
+        chunk.copyInto(body, destinationOffset = 2)
+        var sum = 0L
+        for (i in 0 until (2 + chunk.size)) {
+            sum += (body[i].toInt() and 0xFF)
+        }
+        intToBe4((sum and 0xFFFFFFFFL).toInt()).copyInto(body, destinationOffset = 2 + chunk.size)
+        return getProtocol(CMD_DIAL_TRANSFER, SUB_DIAL_FILE, body)
+    }
+
+    /**
+     * Short `0xDC` acknowledgment sent back to the badge for received `0xCD` status packets:
+     * `[0xDC, 0x00, 0x05, rxCmd, rxSub, rxLenHi, rxLenLo, 0x01]`.
+     */
+    fun buildNotifyAck(packet: ByteArray): ByteArray? {
+        if (packet.size < 6 || (packet[0].toInt() and 0xFF) != MAGIC_CD) return null
+        val cmd = packet[3]
+        val sub = packet[5]
+        val len = packet.size
+        return byteArrayOf(
+            MAGIC_DC.toByte(), 0x00, 0x05,
+            cmd, sub,
+            ((len ushr 8) and 0xFF).toByte(),
+            (len and 0xFF).toByte(),
+            0x01
+        )
+    }
+
+    /**
      * `cmd 31 sub 3` finish frame.
      * - `sumOnly = true` (default): 4-byte BE byte-sum verified via iOS sysdiagnose capture on DG01.
      * - `sumOnly = false`: 8-byte `[len BE 4][sum BE 4]` from older FitPro APK `calculateFinishCheckcode`.
@@ -293,9 +401,12 @@ object Dg01Protocol {
             steps += PreflightStep("Dial read 32/3 ($i/15)", getNoValueProtocol(CMD_DIAL_READ, 3), 45L)
         }
         steps += PreflightStep("DC short #3 (pre-weather)", PREFLIGHT_UPLOAD2_DC_BEFORE_WEATHER, 90L)
-        steps += PreflightStep("Weather frag 1/3", PREFLIGHT_UPLOAD2_WEATHER_FRAG1, 90L)
-        steps += PreflightStep("Weather frag 2/3", PREFLIGHT_UPLOAD2_WEATHER_FRAG2, 90L)
-        steps += PreflightStep("Weather frag 3/3", PREFLIGHT_UPLOAD2_WEATHER_FRAG3, 90L)
+        // Note: Weather frame header declares len=0x004D (80 bytes total).
+        // Complete all 80 bytes (4x20B) so the badge's 0xCD RX parser isn't left mid-frame!
+        steps += PreflightStep("Weather frag 1/4", PREFLIGHT_UPLOAD2_WEATHER_FRAG1, 90L)
+        steps += PreflightStep("Weather frag 2/4", PREFLIGHT_UPLOAD2_WEATHER_FRAG2, 90L)
+        steps += PreflightStep("Weather frag 3/4", PREFLIGHT_UPLOAD2_WEATHER_FRAG3, 90L)
+        steps += PreflightStep("Weather frag 4/4 (pad)", ByteArray(20), 90L)
         return steps
     }
 
@@ -349,14 +460,19 @@ object Dg01Protocol {
         return (cmd == 0x15 && sub == 0x0C) || (cmd == 0x20 && sub == 0x01)
     }
 
-    fun isFatalWatchThemeStatus(code: Int): Boolean = code in setOf(1, 3, 4, 5, 7)
+    fun isFatalWatchThemeStatus(code: Int): Boolean =
+        code in setOf(1, 3, 4, 5, 7) || (code in 100_000_000 until 200_000_000)
 
-    fun watchThemeErrorMessage(code: Int): String? = when (code) {
-        1 -> "Verification / checksum failed (ERROR_CHECK)"
-        3 -> "Battery too low on badge (ERROR_BATTERY_LOW)"
-        4 -> "Badge is charging — unplug to upload (ERROR_CHARGE_BATTERY)"
-        5 -> "Out of memory on badge (ERROR_OUT_OF_MEMORY)"
-        7 -> "Badge not ready / unknown error (ERROR_UNKNOWN)"
+    fun watchThemeErrorMessage(code: Int): String? = when {
+        code == 1 -> "Verification / checksum failed (ERROR_CHECK)"
+        code == 3 -> "Battery too low on badge (ERROR_BATTERY_LOW)"
+        code == 4 -> "Badge is charging — unplug to upload (ERROR_CHARGE_BATTERY)"
+        code == 5 -> "Out of memory on badge (ERROR_OUT_OF_MEMORY)"
+        code == 7 -> "Badge not ready / unknown error (ERROR_UNKNOWN)"
+        code in 100_000_000 until 200_000_000 -> {
+            val needKiB = (code - 100_000_000) / 1024.0
+            "Insufficient storage on badge — need ${String.format("%.1f", needKiB)} KiB more space (delete an image in badge Settings)"
+        }
         else -> null
     }
 
@@ -396,6 +512,10 @@ object Dg01Protocol {
                 }
             }
         }
+        val maxStreamChunk = if (p.size >= 32) {
+            ((p[30].toInt() and 0xFF) shl 8) or (p[31].toInt() and 0xFF)
+        } else null
+
         return DialClockInfo(
             screenType = screenType,
             grade = grade,
@@ -403,7 +523,8 @@ object Dg01Protocol {
             height = height,
             mchModel = mchName,
             mainModel = mainModel,
-            configByte = config
+            configByte = config,
+            maxStreamChunkSize = maxStreamChunk?.takeIf { it > 4 }
         )
     }
 
@@ -479,7 +600,8 @@ data class DialClockInfo(
     val height: Int,
     val mchModel: String? = null,
     val mainModel: String? = null,
-    val configByte: Int? = null
+    val configByte: Int? = null,
+    val maxStreamChunkSize: Int? = null
 ) {
     val recommendedChunkSize: Int
         get() = Dg01Protocol.recommendedChunkSizeFromConfig(configByte)

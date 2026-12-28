@@ -353,10 +353,12 @@ class Dg01BleManager(private val context: Context) {
 
         _connectionState.value = ConnectionState.READY
 
-        // Auto-fetch DIS, Battery, and Dial Dimensions right after connecting
+        // Auto-fetch DIS, Battery, Dial Dimensions, and Free Storage right after connecting
         refreshDeviceInfoInternal()
         delay(150)
         readDialDimensionsInternal()
+        delay(100)
+        readFreeStorageInternal()
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -470,6 +472,10 @@ class Dg01BleManager(private val context: Context) {
             log(LogDirection.RX, "Battery notify: ${pct?.let { "$it%" } ?: "?"}", value.toHexString())
             return
         }
+        // Always log raw NUS notify frames so we never miss unexpected badge ACKs/errors
+        val dc = Dg01Protocol.parseDcShort(value)
+        val dcTag = if (dc != null) " [DC cmd=${dc.first} sub=${dc.second}]" else ""
+        log(LogDirection.RX, "NUS (${value.size}B)$dcTag", value.toHexString(48))
         nusNotifyChannel.trySend(value.copyOf())
     }
 
@@ -668,7 +674,65 @@ class Dg01BleManager(private val context: Context) {
     }
 
     fun readDialDimensions() {
-        scope.launch { readDialDimensionsInternal() }
+        scope.launch {
+            readDialDimensionsInternal()
+            delay(80)
+            readFreeStorageInternal()
+        }
+    }
+
+    private suspend fun readFreeStorageInternal(): Long? {
+        if (uartTxChar == null) return null
+        drainPendingNotifies()
+        val frame = Dg01Protocol.buildGetFreeStorage()
+        log(LogDirection.TX, "Read Free Storage (cmd 32/4)", frame.toHexString())
+        if (!writeUartRaw(frame, writeWithoutResponse = true)) return null
+        val asm = CdNotifyAssembler()
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < deadline) {
+            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val data = withTimeoutOrNull(left) { nusNotifyChannel.receive() } ?: break
+            for (pkt in asm.push(data)) {
+                Dg01Protocol.buildNotifyAck(pkt)?.let { ack ->
+                    writeUartRaw(ack, writeWithoutResponse = true)
+                }
+                val freeBytes = Dg01Protocol.parseFreeStorageBytes(pkt)
+                if (freeBytes != null) {
+                    _deviceInfo.update { it.copy(freeStorageBytes = freeBytes) }
+                    log(LogDirection.INFO, "Free Storage: ${freeBytes / 1024} KiB ($freeBytes B)")
+                    return freeBytes
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun queryStreamTokenInternal(): Int {
+        if (uartTxChar == null) return Dg01Protocol.BG02_DEFAULT_STREAM_TOKEN
+        drainPendingNotifies()
+        val frame = Dg01Protocol.buildGetStreamToken()
+        log(LogDirection.TX, "Query Transfer Token (cmd 32/3)", frame.toHexString())
+        if (!writeUartRaw(frame, writeWithoutResponse = true)) {
+            return Dg01Protocol.BG02_DEFAULT_STREAM_TOKEN
+        }
+        val asm = CdNotifyAssembler()
+        val deadline = System.currentTimeMillis() + 2_500L
+        while (System.currentTimeMillis() < deadline) {
+            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val data = withTimeoutOrNull(left) { nusNotifyChannel.receive() } ?: break
+            for (pkt in asm.push(data)) {
+                Dg01Protocol.buildNotifyAck(pkt)?.let { ack ->
+                    writeUartRaw(ack, writeWithoutResponse = true)
+                }
+                val token = Dg01Protocol.parseStreamToken(pkt)
+                if (token != null) {
+                    log(LogDirection.INFO, "Transfer token: 0x${token.toString(16).padStart(8, '0')}")
+                    return token
+                }
+            }
+        }
+        log(LogDirection.WARN, "Transfer token timeout — falling back to default 0x000015a2")
+        return Dg01Protocol.BG02_DEFAULT_STREAM_TOKEN
     }
 
     private suspend fun readDialDimensionsInternal(): DialClockInfo? {
@@ -749,37 +813,40 @@ class Dg01BleManager(private val context: Context) {
         scope.launch {
             drainPendingNotifies()
             val asm = CdNotifyAssembler()
-            runPreflight(options, asm)
-            val startFrame = if (options.extendedDialStart) {
-                val mid4 = if (options.mid4FromDims) {
-                    Dg01Protocol.mid4FromDimensions(options.width, options.height)
-                } else {
-                    Dg01Protocol.DEFAULT_EXTENDED_MID4
+            val probes = listOf(
+                "dial31 minimal (5B)" to Dg01Protocol.buildDialStartMinimal(),
+                "dial31 minimal + replacePicPos=0 (6B)" to Dg01Protocol.buildDialStartMinimal(replacePicPos = 0),
+                "dial31 extended OEM mid4 (17B)" to Dg01Protocol.buildDialStartExtended(
+                    fileLength = payloadSize,
+                    mid4 = Dg01Protocol.DEFAULT_EXTENDED_MID4
+                ),
+                "dial31 extended dims mid4 (17B)" to Dg01Protocol.buildDialStartExtended(
+                    fileLength = payloadSize,
+                    mid4 = Dg01Protocol.mid4FromDimensions(options.width, options.height)
+                ),
+                "file34 start (8B len+sum)" to Dg01Protocol.buildFile34Start(ByteArray(payloadSize.coerceAtLeast(1)))
+            )
+            for ((label, frame) in probes) {
+                drainPendingNotifies()
+                asm.clear()
+                log(LogDirection.TX, "PROBE [$label]", frame.toHexString())
+                writeUartFragmented(frame, options.gattFragmentBytes, options.gattFragmentGapMs, options.writeWithoutResponse)
+                val end = System.currentTimeMillis() + 2_500L
+                var gotReply = false
+                while (System.currentTimeMillis() < end) {
+                    val data = withTimeoutOrNull(300L) { nusNotifyChannel.receive() } ?: continue
+                    gotReply = true
+                    asm.push(data).forEach { pkt ->
+                        val st = Dg01Protocol.parseDialWatchAckStatus(pkt, looseAck = true)
+                        log(LogDirection.INFO, "  PROBE [$label] 0xCD status=$st", pkt.toHexString(48))
+                    }
                 }
-                Dg01Protocol.buildDialStartExtended(fileLength = payloadSize, mid4 = mid4)
-            } else {
-                Dg01Protocol.buildDialStartMinimal()
-            }
-            log(LogDirection.TX, "Dial Start Probe (cmd 31/2)", startFrame.toHexString())
-            writeUartFragmented(startFrame, options.gattFragmentBytes, options.gattFragmentGapMs, options.writeWithoutResponse)
-
-            val end = System.currentTimeMillis() + 6_000L
-            var count = 0
-            while (System.currentTimeMillis() < end) {
-                val data = withTimeoutOrNull(400L) { nusNotifyChannel.receive() } ?: continue
-                count++
-                log(LogDirection.RX, "Probe notify #$count (${data.size}B)", data.toHexString())
-                Dg01Protocol.parseDcShort(data)?.let { (c, s) ->
-                    log(LogDirection.INFO, "  DC short: cmd=$c sub=$s")
+                if (!gotReply) {
+                    log(LogDirection.WARN, "  PROBE [$label] -> no reply (2.5s)")
                 }
-                asm.push(data).forEach { pkt ->
-                    val status = Dg01Protocol.parseDialWatchAckStatus(pkt, looseAck = true)
-                    log(LogDirection.INFO, "  0xCD assembled (${pkt.size}B) status=$status", pkt.toHexString(48))
-                }
+                delay(200)
             }
-            if (count == 0) {
-                log(LogDirection.INFO, "Probe complete: no notifies in 6s")
-            }
+            log(LogDirection.INFO, "Handshake probe matrix complete.")
         }
     }
 
@@ -814,9 +881,27 @@ class Dg01BleManager(private val context: Context) {
     }
 
     private suspend fun executeUpload(payload: ByteArray, options: UploadOptions) {
+        val isBg02Jpeg = options.protocol == UploadProtocol.BG02_JPEG
+        val isBg02Avi = options.protocol == UploadProtocol.BG02_AVI
+        val isBg02Media = isBg02Jpeg || isBg02Avi
         val useFile34 = options.protocol == UploadProtocol.FILE_34
         val dialInfo = _deviceInfo.value.dialInfo
-        val chunkSize = (options.chunkSizeOverride ?: dialInfo?.recommendedChunkSize ?: 200).coerceIn(20, 512)
+        val chunkSize = if (isBg02Media) {
+            dialInfo?.maxStreamChunkSize ?: Dg01Protocol.BG02_JPEG_CHUNK_SIZE
+        } else {
+            (options.chunkSizeOverride ?: dialInfo?.recommendedChunkSize ?: 200).coerceIn(20, 512)
+        }
+        val effectiveWriteNoResp = if (isBg02Media) options.fastMtuUpload else options.writeWithoutResponse
+        val effectiveFrag = if (isBg02Media) {
+            if (options.fastMtuUpload) (negotiatedMtu - 3).coerceIn(20, 487) else 20
+        } else {
+            options.gattFragmentBytes
+        }
+        val effectiveGapMs = if (isBg02Media) {
+            if (options.fastMtuUpload) 4L else 3L
+        } else {
+            options.gattFragmentGapMs
+        }
         val totalChunks = (payload.size + chunkSize - 1) / chunkSize
         val startTime = System.currentTimeMillis()
 
@@ -838,38 +923,54 @@ class Dg01BleManager(private val context: Context) {
         drainPendingNotifies()
         val asm = CdNotifyAssembler()
 
-        // 1. Preflight sequence
-        if (options.preflight != PreflightMode.NONE) {
-            _uploadProgress.update { it.copy(phase = "Running preflight (${options.preflight.label})…") }
-            runPreflight(options, asm)
-            delay(200)
+        // 1. Preflight / dynamic transfer token
+        val streamToken = if (isBg02Media) {
+            _uploadProgress.update { it.copy(phase = "Requesting transfer token…") }
+            queryStreamTokenInternal()
+        } else {
+            if (options.preflight != PreflightMode.NONE) {
+                _uploadProgress.update { it.copy(phase = "Running preflight (${options.preflight.label})…") }
+                runPreflight(options, asm)
+                delay(200)
+            }
+            Dg01Protocol.BG02_DEFAULT_STREAM_TOKEN
         }
 
         // 2. Start frame
         _uploadProgress.update { it.copy(phase = "Sending start handshake…") }
-        val startFrame = if (useFile34) {
-            Dg01Protocol.buildFile34Start(payload)
-        } else if (options.extendedDialStart) {
-            val mid4 = if (options.mid4FromDims) {
-                Dg01Protocol.mid4FromDimensions(options.width, options.height)
-            } else {
-                Dg01Protocol.DEFAULT_EXTENDED_MID4
+        val startFrame = when {
+            isBg02Avi -> Dg01Protocol.buildBg02MediaStart(
+                payloadLength = payload.size,
+                mediaType = Dg01Protocol.MEDIA_TYPE_AVI,
+                streamToken = streamToken
+            )
+            isBg02Jpeg -> Dg01Protocol.buildBg02MediaStart(
+                payloadLength = payload.size,
+                mediaType = Dg01Protocol.MEDIA_TYPE_JPEG,
+                streamToken = streamToken
+            )
+            useFile34 -> Dg01Protocol.buildFile34Start(payload)
+            options.extendedDialStart -> {
+                val mid4 = if (options.mid4FromDims) {
+                    Dg01Protocol.mid4FromDimensions(options.width, options.height)
+                } else {
+                    Dg01Protocol.DEFAULT_EXTENDED_MID4
+                }
+                Dg01Protocol.buildDialStartExtended(fileLength = payload.size, mid4 = mid4)
             }
-            Dg01Protocol.buildDialStartExtended(fileLength = payload.size, mid4 = mid4)
-        } else {
-            Dg01Protocol.buildDialStartMinimal()
+            else -> Dg01Protocol.buildDialStartMinimal()
         }
 
         log(
             LogDirection.TX,
-            "Upload START (${options.protocol.label}, ${payload.size}B, chunk=${chunkSize}B, frag=${options.gattFragmentBytes}B)",
+            "Upload START (${options.protocol.label}, ${payload.size}B, chunk=${chunkSize}B, frag=${effectiveFrag}B, noResp=$effectiveWriteNoResp)",
             startFrame.toHexString()
         )
-        if (!writeUartFragmented(startFrame, options.gattFragmentBytes, options.gattFragmentGapMs, options.writeWithoutResponse)) {
+        if (!writeUartFragmented(startFrame, effectiveFrag, effectiveGapMs, effectiveWriteNoResp)) {
             error("Failed to write start frame")
         }
 
-        if (options.skipStartAck && !useFile34) {
+        if (options.skipStartAck && !useFile34 && !isBg02Media) {
             log(LogDirection.WARN, "Skipping start ACK (--skip-start-ack)")
             delay(150)
             drainPendingNotifies()
@@ -877,10 +978,12 @@ class Dg01BleManager(private val context: Context) {
             waitForAckStatus(
                 asm = asm,
                 wantStatus = 1000,
-                timeoutMs = options.stepTimeoutMs,
+                timeoutMs = maxOf(options.stepTimeoutMs, 15_000L),
                 useFile34 = useFile34,
                 looseAck = options.looseAck,
-                allowStartBanner = true
+                allowStartBanner = !isBg02Media,
+                sendNotifyAck = isBg02Media,
+                writeWithoutResponse = effectiveWriteNoResp
             )
             log(LogDirection.INFO, "Start ACK received (1000)")
         }
@@ -893,20 +996,20 @@ class Dg01BleManager(private val context: Context) {
         while (offset < payload.size) {
             val end = (offset + chunkSize).coerceAtMost(payload.size)
             val piece = payload.copyOfRange(offset, end)
-            val frame = if (useFile34) {
-                Dg01Protocol.buildFile34Chunk(seq, piece)
-            } else {
-                Dg01Protocol.buildDialFileChunk(seq, piece)
+            val frame = when {
+                isBg02Media -> Dg01Protocol.buildBg02JpegChunk(seq, piece)
+                useFile34 -> Dg01Protocol.buildFile34Chunk(seq, piece)
+                else -> Dg01Protocol.buildDialFileChunk(seq, piece)
             }
 
             var sentOk = false
             var lastErr: Throwable? = null
             for (attempt in 1..maxAttempts) {
-                if (!writeUartFragmented(frame, options.gattFragmentBytes, options.gattFragmentGapMs, options.writeWithoutResponse)) {
+                if (!writeUartFragmented(frame, effectiveFrag, effectiveGapMs, effectiveWriteNoResp)) {
                     lastErr = IllegalStateException("GATT write failed on chunk $seq")
                     continue
                 }
-                if (options.blindChunks) {
+                if (options.blindChunks && !isBg02Media) {
                     delay(options.blindChunkGapMs.coerceAtLeast(5L))
                     sentOk = true
                     break
@@ -915,10 +1018,12 @@ class Dg01BleManager(private val context: Context) {
                     waitForAckStatus(
                         asm = asm,
                         wantStatus = 1000 + seq,
-                        timeoutMs = options.stepTimeoutMs,
+                        timeoutMs = maxOf(options.stepTimeoutMs, 15_000L),
                         useFile34 = useFile34,
                         looseAck = options.looseAck,
-                        allowStartBanner = false
+                        allowStartBanner = false,
+                        sendNotifyAck = isBg02Media,
+                        writeWithoutResponse = effectiveWriteNoResp
                     )
                     sentOk = true
                     break
@@ -943,7 +1048,7 @@ class Dg01BleManager(private val context: Context) {
                     bytesPerSecond = offset / elapsedSec
                 )
             }
-            if (seq == 1 || seq % 50 == 0 || offset >= payload.size) {
+            if (isBg02Media || seq == 1 || seq % 50 == 0 || offset >= payload.size) {
                 log(LogDirection.TX, "Chunk $seq/$totalChunks ($offset/${payload.size} B)")
             }
             seq++
@@ -954,14 +1059,14 @@ class Dg01BleManager(private val context: Context) {
         val finishFrame = if (useFile34) {
             Dg01Protocol.buildFile34Finish()
         } else {
-            Dg01Protocol.buildDialFinish(payload, sumOnly = options.finishSumOnly)
+            Dg01Protocol.buildDialFinish(payload, sumOnly = if (isBg02Media) true else options.finishSumOnly)
         }
         log(LogDirection.TX, "Upload FINISH", finishFrame.toHexString())
-        if (!writeUartFragmented(finishFrame, options.gattFragmentBytes, options.gattFragmentGapMs, options.writeWithoutResponse)) {
+        if (!writeUartFragmented(finishFrame, effectiveFrag, effectiveGapMs, effectiveWriteNoResp)) {
             error("Failed to write finish frame")
         }
 
-        if (options.skipFinishAck) {
+        if (options.skipFinishAck && !isBg02Media) {
             delay(250)
             drainPendingNotifies()
             log(LogDirection.INFO, "Finish sent (ACK skipped). Check badge display!")
@@ -969,10 +1074,12 @@ class Dg01BleManager(private val context: Context) {
             waitForAckStatus(
                 asm = asm,
                 wantStatus = 2,
-                timeoutMs = options.stepTimeoutMs,
+                timeoutMs = maxOf(options.stepTimeoutMs, 15_000L),
                 useFile34 = useFile34,
                 looseAck = options.looseAck,
-                allowStartBanner = false
+                allowStartBanner = false,
+                sendNotifyAck = isBg02Media,
+                writeWithoutResponse = effectiveWriteNoResp
             )
             log(LogDirection.INFO, "Badge confirmed upload success (status 2)!")
         }
@@ -988,6 +1095,11 @@ class Dg01BleManager(private val context: Context) {
             bytesPerSecond = payload.size / elapsedSec,
             completed = true
         )
+
+        if (isBg02Media) {
+            delay(250)
+            readFreeStorageInternal()
+        }
     }
 
     private suspend fun runPreflight(options: UploadOptions, asm: CdNotifyAssembler) {
@@ -1012,21 +1124,23 @@ class Dg01BleManager(private val context: Context) {
         timeoutMs: Long,
         useFile34: Boolean,
         looseAck: Boolean,
-        allowStartBanner: Boolean
+        allowStartBanner: Boolean,
+        sendNotifyAck: Boolean = false,
+        writeWithoutResponse: Boolean = true
     ) {
         withTimeout(timeoutMs) {
             while (true) {
                 val data = nusNotifyChannel.receive()
-                // Short 0xDC ACK handling (matches dg01-ble `wait_notify_status` + iOS capture)
+                // Short 0xDC ACK handling (transport-level ack vs protocol status)
+                // Note: BG02/DG01 sends `DC 1F 02` immediately followed (~1ms) by `CD 20 01 status=1000`.
+                // Wait for the authoritative `0xCD` status for dial31 start/finish unless cmd==0 short ACK.
                 val dc = Dg01Protocol.parseDcShort(data)
-                if (dc != null) {
+                if (dc != null && !sendNotifyAck) {
                     val (cmd, sub) = dc
                     if (useFile34) {
                         if (cmd == Dg01Protocol.CMD_FILE_UART && sub == 2 && wantStatus == 1000) return@withTimeout
                         if (cmd == Dg01Protocol.CMD_FILE_UART && sub == 3 && wantStatus == 2) return@withTimeout
                     } else {
-                        if (cmd == Dg01Protocol.CMD_DIAL_TRANSFER && sub == Dg01Protocol.SUB_DIAL_START && wantStatus == 1000) return@withTimeout
-                        if (cmd == Dg01Protocol.CMD_DIAL_TRANSFER && sub == Dg01Protocol.SUB_DIAL_FINISH && wantStatus == 2) return@withTimeout
                         if (cmd == 0 && (wantStatus == 1000 || sub == (wantStatus - 1000) || (sub == (wantStatus - 1000) and 0xFF))) {
                             return@withTimeout
                         }
@@ -1034,6 +1148,11 @@ class Dg01BleManager(private val context: Context) {
                 }
 
                 for (pkt in asm.push(data)) {
+                    if (sendNotifyAck) {
+                        Dg01Protocol.buildNotifyAck(pkt)?.let { ack ->
+                            writeUartRaw(ack, writeWithoutResponse = writeWithoutResponse)
+                        }
+                    }
                     if (wantStatus == 1000 && allowStartBanner && Dg01Protocol.isDialStartBannerCd(pkt)) {
                         log(LogDirection.RX, "Dial start banner ACK (0xCD)", pkt.toHexString())
                         return@withTimeout

@@ -95,4 +95,18 @@ class Ru50Etc2EncoderTest {
         assertEquals(0x00, buf[0].toInt() and 0xFF)
         assertEquals(0xF8, buf[1].toInt() and 0xFF)
     }
+
+    @Test
+    fun aviEncoderProducesValidRiffMjpgContainer() {
+        val frame1 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte())
+        val frame2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x03, 0xFF.toByte(), 0xD9.toByte()) // odd length (5B)
+        val avi = AviEncoder.buildMjpegAvi(listOf(frame1, frame2), width = 240, height = 240, fps = 8)
+
+        assertEquals("RIFF", avi.copyOfRange(0, 4).decodeToString())
+        assertEquals("AVI ", avi.copyOfRange(8, 12).decodeToString())
+        val bb = ByteBuffer.wrap(avi).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(avi.size - 8, bb.getInt(4))
+        // Expected size: 232 + (6 + 6) + 2*24 = 292 bytes
+        assertEquals(292, avi.size)
+    }
 }

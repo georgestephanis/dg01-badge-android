@@ -6,10 +6,10 @@ Open-source native Android replacement companion app (Kotlin + Jetpack Compose +
 
 ## Supported Hardware
 
-| Variant | BLE Name(s) | Panel | Chunk Hint (`cmd 32/2`) | Status |
+| Variant | BLE Name(s) | Panel | Media Protocol | Status |
 |---|---|---|---|---|
-| **BG02 (`LJ733_MB_V1.5`, FW `V35922`)** | `BG02` | 240 × 240 IPS | `0x07` → 120 B | Hardware-verified (connect, DIS, battery, dial-dims, sync-time, find-me) |
-| **Youjie DG01 (`LJ733_MB_V1.1`)** | `DG01`, `CCC6865` | 360 × 360 IPS | Auto (`120 B` or `200 B`) | Protocol-aligned with `DynamicDevices/lcd-badge-ble` |
+| **BG02 (`LJ733_MB_V1.5`, FW `V35922`)** | `BG02` | 240 × 240 IPS | **JPEG (`0x02`) + MJPEG AVI (`0x01`)**, 5,000 B chunks | **Hardware-verified end-to-end** (connect, DIS, battery, storage, dial-dims, sync-time, find-me, image display) |
+| **Youjie DG01 (`LJ733_MB_V1.1`)** | `DG01`, `CCC6865` | 360 × 360 IPS | `dial31` / `file34` + RU50 (ETC2) / RGB565 / BG02 media | Protocol-aligned with `DynamicDevices/lcd-badge-ble` |
 
 ## Features
 
@@ -18,12 +18,13 @@ Open-source native Android replacement companion app (Kotlin + Jetpack Compose +
 - **Badge Dashboard:**
   - Live **Battery Service (`0x180F` / `0x2A19`)** read & notify (handles multi-octet OEM battery payloads).
   - Full **Device Information Service (`0x180A`)** decoding (Manufacturer, Model, Hardware/Firmware/Software rev, Serial, PnP ID).
-  - **Dial Geometry (`cmd 32/2`)** reader — auto-detects screen width × height and `config`-based chunk size (`120 B` vs `200 B`) and synchronizes Image Studio canvas dimensions automatically.
+  - **Dial Geometry (`cmd 32/2`) & Free Flash Storage (`cmd 32/4`)** reader — auto-detects screen resolution, max chunk size (`5000 B` on BG02), and available flash storage in KiB.
   - **Sync Time (`cmd 18/1`)** and **Find Badge (`cmd 18/11`)**.
-- **Image Studio (Pure Kotlin — zero NDK):**
-  - Built-in **Name Badge** generator, **Photo/Image** importer (fill/fit/zoom/pan + live circular preview), **Solid Color** test generator, and **Raw `.bin`** uploader.
-  - Pure-Kotlin **ETC2 RGB8** block compressor + **JieLi RU50** container builder with exact vendor CRC-16/XMODEM checksums (~30 KB @ 240×240, ~66 KB @ 360×360), plus raw **RGB565 LE/BE**.
-  - Live **Protocol & Transfer Tuning** drawer (`dial31` / `file34`, `upload-2` capture preflight, minimal vs 17-byte extended start, 4-byte sum-only vs 8-byte finish, 20-byte GATT fragmentation w/ 3 ms gap, blind chunks, skip start/finish ACK, loose ACK).
+- **Image & Animation Studio (Pure Kotlin — zero NDK):**
+  - **Still Images:** Built-in **Name Badge** generator, **Photo/Image** importer (fill/fit/zoom/pan + live circular preview), **Solid Color** test generator, and **Raw `.bin`** uploader.
+  - **Animations (MJPEG AVI):** Built-in looping **Cyber Animations** (*Spinning Ring*, *Pulse Halo*, *Rainbow Ring*) plus **Animated GIF** and **Video (`MP4`/`WebM`/`MOV`)** import with configurable FPS & clip length, live animated bezel preview, and automatic storage-budget JPEG compression.
+  - **Encoders:** **BG02 JPEG** (≤ 38 KiB baseline JPEG + 4B BE length), **BG02 MJPEG AVI** (`RIFF`/`AVI ` `MJPG` with `idx1` index), **JieLi RU50** (ETC2 RGB8 + CRC-16/XMODEM), and raw **RGB565 LE/BE**.
+  - **Fast MTU Transfers:** Uses negotiated MTU (up to 487 B/write) with optional 20-byte safe fragmentation toggle and full protocol tuning controls.
 - **Live Protocol Console:** Monospace TX/RX/ACK hex trace, one-tap clipboard export, `adb logcat -s DG01Badge` mirroring, and diagnostic probes (`cmd 26` keys, `cmd 32/1`, `cmd 35/1`, `cmd 31/2` start probe).
 
 ## Architecture
@@ -35,9 +36,11 @@ app/src/main/java/com/dg01/badge/
 │   ├── GattUuids.kt              # DG01 (7e40), FitPro APK (6e40), SIG DIS/BAS, JieLi vendor UUIDs
 │   └── Dg01Protocol.kt           # 0xCD / 0xDC framing, CdNotifyAssembler, cmd 18/26/31/32/34/35 parsers
 ├── imaging/
+│   ├── AviEncoder.kt             # Pure-Kotlin RIFF/AVI MJPEG container builder with idx1 index
+│   ├── AnimationProcessor.kt     # GIF, video (MediaMetadataRetriever), & procedural cyber loops
 │   ├── Etc2Encoder.kt            # Pure-Kotlin Khronos ETC2 RGB8 block encoder & reference decoder
 │   ├── Ru50Encoder.kt            # JieLi RU50 container + vendor CRC-16/XMODEM + RGB565 encoder
-│   └── BadgeImageProcessor.kt    # Android Bitmap cropping, circular masking, cyber badge renderer
+│   └── BadgeImageProcessor.kt    # Android Bitmap cropping, circular masking, JPEG & cyber badge renderer
 ├── ble/
 │   ├── Dg01BleModels.kt          # UI/protocol state models & UploadOptions
 │   └── Dg01BleManager.kt         # Serialized BluetoothGatt client & upload state machine
@@ -84,7 +87,8 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"   # Linux: $HOME/Android/Sdk
 
 ## Credits & References
 
-- **[DynamicDevices/lcd-badge-ble](https://github.com/DynamicDevices/lcd-badge-ble)** — Reverse-engineering notes (`PROTOCOL.md`), Rust `dg01-ble` CLI, and `ru50_convert.py`.
+- **[DynamicDevices/lcd-badge-ble](https://github.com/DynamicDevices/lcd-badge-ble)** — Reverse-engineering notes (`PROTOCOL.md`), Rust `dg01-ble` CLI, `ru50_convert.py`, and PR #4 (`yyano`, BG02 `V35922` JPEG upload profile).
+- **[usokawa/web-badge-studio](https://github.com/usokawa/web-badge-studio)** — Web Bluetooth studio documenting the BG02/SuperBand transfer token (`cmd 32/3`), free storage query (`cmd 32/4`), MJPEG AVI (`0x01`) animation format, and fast MTU streaming.
 - **[ElectronicCats/jieli-ble-badge-research](https://github.com/ElectronicCats/jieli-ble-badge-research)** — JieLi AC707N/BR35 hardware documentation (including `BG02 / LJ733_MB_V1.5`), RCSP/OTA tooling, and open firmware research.
 
 ## License
